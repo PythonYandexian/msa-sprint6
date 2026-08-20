@@ -1,0 +1,77 @@
+@startuml Replication_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Deployment.puml
+
+title Схема репликации данных между Cloud Region\nШардирование по Market: запись всегда локальна, глобально реплицируются только справочники
+
+AddElementTag("global", $bgColor="#2E7D5B", $fontColor="#FFFFFF", $borderColor="#1D5039", $legendText="Глобально реплицируемые данные")
+AddElementTag("local", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Данные Market — не покидают Home Region")
+AddElementTag("isolated", $bgColor="#8C4A4A", $fontColor="#FFFFFF", $borderColor="#5C3030", $legendText="Жёсткая локализация по закону")
+
+AddRelTag("global_repl", $textColor="#2E7D5B", $lineColor="#2E7D5B", $legendText="Глобальная репликация, задержка до 30 с")
+AddRelTag("pair", $textColor="#B07C3F", $lineColor="#B07C3F", $lineStyle=DashedLine(), $legendText="Асинхронная репликация в парный регион для failover")
+AddRelTag("aggregate", $textColor="#7A5EA8", $lineColor="#7A5EA8", $lineStyle=DottedLine(), $legendText="Только предагрегированные данные без ПДн")
+AddRelTag("forbidden", $textColor="#8C4A4A", $lineColor="#8C4A4A", $lineStyle=DottedLine(), $legendText="Репликация запрещена")
+
+Deployment_Node(global_plane, "Глобальный контур управления", "Реплицируется во все регионы") {
+    Container(iam_global, "IAM", "Keycloak", "Realm на каждый Tenant, учётные данные", $tags="global")
+    Container(tenant_reg, "Tenant Registry", "Go", "Tenant, Market, привязка к Home Region", $tags="global")
+    Container(config_global, "Config", "Go", "Конфигурация и фича-флаги по Tenant и Market", $tags="global")
+}
+
+Deployment_Node(sg, "Cloud Region: Singapore", "Гиперскейлер") {
+    Deployment_Node(sg_az, "3 зоны доступности") {
+        ContainerDb(sg_pg, "PostgreSQL", "Основной + синхронная реплика", "Order, Trip, Driver, Ledger рынков SG, MY, TH, PH", $tags="local")
+        ContainerQueue(sg_kafka, "Kafka", "Кластер региона", "Все доменные топики рынков региона", $tags="local")
+        ContainerDb(sg_es, "Elasticsearch", "Гео-индекс", "Восстанавливается из потока", $tags="local")
+    }
+}
+
+Deployment_Node(id, "Cloud Region: Jakarta", "Гиперскейлер") {
+    Deployment_Node(id_az, "3 зоны доступности") {
+        ContainerDb(id_pg, "PostgreSQL", "Основной + синхронная реплика", "Данные рынка ID", $tags="local")
+        ContainerQueue(id_kafka, "Kafka", "Кластер региона", "Доменные топики рынка ID", $tags="local")
+        ContainerDb(id_es, "Elasticsearch", "Гео-индекс", "Восстанавливается из потока", $tags="local")
+    }
+}
+
+Deployment_Node(br, "Cloud Region: São Paulo", "Гиперскейлер") {
+    Deployment_Node(br_az, "3 зоны доступности") {
+        ContainerDb(br_pg, "PostgreSQL", "Основной + синхронная реплика", "Данные рынков BR, AR, CL, CO", $tags="local")
+        ContainerQueue(br_kafka, "Kafka", "Кластер региона", "Доменные топики рынков региона", $tags="local")
+        ContainerDb(br_es, "Elasticsearch", "Гео-индекс", "Восстанавливается из потока", $tags="local")
+    }
+}
+
+Deployment_Node(ru, "Cloud Region: ru-central1", "Yandex Cloud — 152-ФЗ") {
+    Deployment_Node(ru_az, "3 зоны доступности") {
+        ContainerDb(ru_pg, "PostgreSQL", "Основной + синхронная реплика", "Данные рынка RU. Вывоз запрещён законом", $tags="isolated")
+        ContainerQueue(ru_kafka, "Kafka", "Кластер региона", "Доменные топики рынка RU", $tags="isolated")
+        ContainerDb(ru_es, "Elasticsearch", "Гео-индекс", "Восстанавливается из потока", $tags="isolated")
+    }
+}
+
+Deployment_Node(analytics_plane, "Контур аналитики", "Получает только агрегаты") {
+    ContainerDb(ch, "ClickHouse", "Аналитическое хранилище", "Предагрегированные данные по Market, без персональных сведений", $tags="global")
+}
+
+' === Глобальная репликация справочников ===
+Rel(global_plane, sg_kafka, "platform.tenant.v1, platform.config.v1", $tags="global_repl")
+Rel(global_plane, id_kafka, "platform.tenant.v1, platform.config.v1", $tags="global_repl")
+Rel(global_plane, br_kafka, "platform.tenant.v1, platform.config.v1", $tags="global_repl")
+Rel(global_plane, ru_kafka, "platform.tenant.v1, platform.config.v1", $tags="global_repl")
+
+' === Парная репликация для failover ===
+BiRel(sg_pg, id_pg, "Асинхронная репликация данных рынков без жёсткой локализации.\nОснова переезда при отказе региона, RTO 15 мин", $tags="pair")
+
+' === Аналитика ===
+Rel(sg_kafka, ch, "Агрегаты по Market", $tags="aggregate")
+Rel(id_kafka, ch, "Агрегаты по Market", $tags="aggregate")
+Rel(br_kafka, ch, "Агрегаты по Market", $tags="aggregate")
+Rel(ru_kafka, ch, "Агрегаты по Market, без персональных данных", $tags="aggregate")
+
+' === Явные запреты ===
+Rel(ru_pg, sg_pg, "ЗАПРЕЩЕНО: 152-ФЗ. При отказе региона — Degradation Mode", $tags="forbidden")
+Rel(br_pg, sg_pg, "Только холодный перенос при аварии дольше 4 ч, решением руководства", $tags="forbidden")
+
+SHOW_LEGEND()
+@enduml

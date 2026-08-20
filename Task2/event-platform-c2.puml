@@ -1,0 +1,120 @@
+@startuml Event_Platform_C2_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Диаграмма контейнеров (C2). Событийная платформа GoFuture\nОдин Cloud Region: кластер Kafka, потоковая обработка, саги, наблюдаемость
+
+AddElementTag("observability", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Инструменты наблюдаемости")
+AddElementTag("added", $bgColor="#2E7D5B", $fontColor="#FFFFFF", $borderColor="#1D5039", $legendText="Добавляется к существующему стеку")
+AddElementTag("streaming", $bgColor="#7A5EA8", $fontColor="#FFFFFF", $borderColor="#523F70", $legendText="Событийная платформа и потоковая обработка")
+
+AddRelTag("event", $textColor="#5C8A3C", $lineColor="#5C8A3C", $legendText="Публикация и потребление доменных событий")
+AddRelTag("telemetry", $textColor="#4B7BA8", $lineColor="#4B7BA8", $lineStyle=DottedLine(), $legendText="Телеметрия: трассировки, метрики, логи")
+AddRelTag("saga", $textColor="#A8442E", $lineColor="#A8442E", $legendText="Шаги оркестрованной денежной саги")
+
+Person(sre, "SRE-инженер", "Дежурит, разбирает инциденты")
+Person(product, "Продуктовая команда", "Владеет бизнес-метриками своего контекста")
+
+System_Boundary(region, "Cloud Region — идентичный набор в каждом регионе") {
+
+  System_Boundary(producers, "Издатели событий") {
+    Container(order_svc, "Order", "Go", "OrderCreated, OrderCancelled")
+    Container(trip_svc, "Trip", "Go", "TripStarted, TripCompleted, TripCancelled")
+    Container(matching_svc, "Matching", "Go", "OrderMatched")
+    Container(location_ingest, "Location Ingest", "Go", "DriverLocationUpdated, до 200 тыс. событий/с")
+    Container(driver_state, "Driver State", "Go", "DriverStateChanged")
+    Container(payment_svc, "Payment", "Python", "PaymentAuthorized, PaymentCaptured, PaymentFailed")
+    Container(payout_svc, "Payout", "Python", "PayoutAccrued, PayoutSettled")
+  }
+
+  System_Boundary(platform, "Событийная платформа") {
+    ContainerQueue(kafka, "Kafka Cluster", "Kafka", "Топик на агрегат, ключ — идентификатор агрегата.\nТелеметрия: 512 партиций, retention 24 ч", $tags="streaming")
+    Container(schema_registry, "Schema Registry", "Confluent", "Схемы Protobuf, только совместимая эволюция", $tags="streaming")
+    ContainerQueue(dlq, "DLQ", "Kafka", "Отравленные сообщения по каждому топику", $tags="streaming")
+    Container(mm2, "Cluster Replication", "MirrorMaker 2", "Реплицирует ТОЛЬКО platform.tenant, platform.config\nи агрегаты аналитики между регионами", $tags="streaming")
+  }
+
+  System_Boundary(processing, "Потоковая обработка") {
+    Container(flink, "Flink Cluster", "Flink", "Surge по Geo Zone, детектирование Hot Zone,\nобогащение событий, потоковый фрод-скоринг", $tags="streaming")
+    ContainerDb(flink_state, "Checkpoint Storage", "S3-совместимое", "Контрольные точки и savepoints заданий", $tags="streaming")
+  }
+
+  System_Boundary(consumers, "Потребители") {
+    Container(saga_orch, "Payment Saga Orchestrator", "Python", "Оркестрация денежного контура.\nЗапускается по TripCompleted, pivot — CAPTURE_PAYMENT")
+    Container(surge_svc, "Surge", "Python", "Применение множителя к Fare")
+    Container(notification_svc, "Notification", "Python", "Уведомления по событиям жизненного цикла")
+    Container(fraud_svc, "Fraud Scoring", "Python", "Оценка риска")
+    Container(ledger_svc, "Ledger", "Python", "Проводки по идемпотентному ключу")
+    ContainerDb(clickhouse, "Analytics Store", "ClickHouse", "Предагрегированные данные")
+  }
+
+  System_Boundary(observability, "Наблюдаемость") {
+    Container(otel, "OpenTelemetry Collector", "OTel", "Сбор трассировок и метрик со всех сервисов", $tags="added")
+    Container(tempo, "Tempo", "Хранилище трассировок", "Распределённая трассировка пути запроса", $tags="added")
+    Container(prometheus, "Prometheus", "Метрики", "Сбор метрик сервисов и инфраструктуры", $tags="observability")
+    Container(kafka_exporter, "Kafka Exporter + Burrow", "Экспортёр", "Задержка потребителей, состояние партиций", $tags="added")
+    Container(flink_metrics, "Flink Metrics Reporter", "Экспортёр", "Задержка контрольных точек, отставание по event time", $tags="added")
+    Container(loki, "Loki", "Логи", "Логи связаны с трассировками по correlation_id", $tags="observability")
+    Container(alertmanager, "Alertmanager", "Алертинг", "Правила по скорости расходования бюджета ошибок", $tags="observability")
+  }
+}
+
+System_Boundary(global, "Глобальный контур — над всеми регионами") {
+  Container(thanos, "Thanos", "Агрегация метрик", "Единый обзор поверх четырёх Cloud Region", $tags="added")
+  Container(grafana, "Grafana", "Дашборды", "Бизнес-метрики, поток событий, RED, USE", $tags="observability")
+}
+
+' === Публикация событий ===
+Rel(order_svc, kafka, "booking.order.v1, ключ order_id", $tags="event")
+Rel(trip_svc, kafka, "booking.trip.v1, ключ trip_id", $tags="event")
+Rel(matching_svc, kafka, "booking.matching.v1", $tags="event")
+Rel(location_ingest, kafka, "geo.driver-location.v1, ключ geo_zone", $tags="event")
+Rel(driver_state, kafka, "driver.state.v1", $tags="event")
+Rel(payment_svc, kafka, "billing.payment.v1", $tags="event")
+Rel(payout_svc, kafka, "billing.payout.v1", $tags="event")
+
+' === Платформа ===
+Rel(schema_registry, kafka, "Проверка совместимости схем Protobuf")
+Rel(kafka, dlq, "Сообщения, не обработанные после повторов")
+Rel(kafka, mm2, "Реплицируемые топики")
+Rel(mm2, kafka, "Топики из других регионов")
+
+' === Потоковая обработка ===
+BiRel(kafka, flink, "Вход: DriverLocationUpdated, OrderCreated, TripStarted\nВыход: SurgeUpdated, HotZoneDetected, обогащённые события", $tags="event")
+Rel(flink, flink_state, "Контрольные точки exactly-once")
+Rel(flink, clickhouse, "Предагрегированные данные")
+
+' === Потребление ===
+Rel(kafka, saga_orch, "TripCompleted запускает сагу", $tags="saga")
+Rel(saga_orch, payment_svc, "AUTHORIZE, CAPTURE, VOID", "gRPC", $tags="saga")
+Rel(saga_orch, fraud_svc, "FRAUD_CHECK", "gRPC", $tags="saga")
+Rel(saga_orch, payout_svc, "ACCRUE, SETTLE", "gRPC", $tags="saga")
+Rel(payment_svc, ledger_svc, "Проводка, идемпотентный ключ", "gRPC")
+Rel(payout_svc, ledger_svc, "Проводка, идемпотентный ключ", "gRPC")
+Rel(kafka, surge_svc, "pricing.surge.v1", $tags="event")
+Rel(kafka, notification_svc, "События жизненного цикла", $tags="event")
+Rel(kafka, fraud_svc, "Поток для скоринга", $tags="event")
+
+' === Наблюдаемость ===
+Rel(order_svc, otel, "Трассировки и метрики", $tags="telemetry")
+Rel(trip_svc, otel, "Трассировки и метрики", $tags="telemetry")
+Rel(location_ingest, otel, "Трассировки и метрики", $tags="telemetry")
+Rel(saga_orch, otel, "Состояние саг, длительность шагов", $tags="telemetry")
+Rel(otel, tempo, "Трассировки", $tags="telemetry")
+Rel(otel, prometheus, "Метрики", $tags="telemetry")
+Rel(kafka, kafka_exporter, "Задержка потребителей, состояние партиций", $tags="telemetry")
+Rel(flink, flink_metrics, "Метрики заданий", $tags="telemetry")
+Rel(kafka_exporter, prometheus, "Метрики потока", $tags="telemetry")
+Rel(flink_metrics, prometheus, "Метрики обработки", $tags="telemetry")
+Rel(order_svc, loki, "Логи с correlation_id", $tags="telemetry")
+Rel(saga_orch, loki, "Логи с correlation_id", $tags="telemetry")
+Rel(prometheus, alertmanager, "Правила по скорости расходования бюджета ошибок")
+Rel(prometheus, thanos, "Метрики региона", $tags="telemetry")
+Rel(thanos, grafana, "Единый обзор по всем регионам", "PromQL")
+Rel(tempo, grafana, "Трассировки")
+Rel(loki, grafana, "Логи")
+Rel(alertmanager, sre, "Вызов дежурного")
+Rel(sre, grafana, "Разбор инцидента")
+Rel(product, grafana, "Бизнес-метрики своего контекста")
+
+SHOW_LEGEND()
+@enduml

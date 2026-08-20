@@ -1,0 +1,85 @@
+@startuml Failover_C4_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Deployment.puml
+
+title Диаграмма аварийного переключения (C4, уровень развёртывания)\nОсновные точки отказа и механизмы переключения
+
+AddElementTag("spof", $bgColor="#8C4A4A", $fontColor="#FFFFFF", $borderColor="#5C3030", $legendText="Точка отказа, требующая механизма защиты")
+AddElementTag("failover_auto", $bgColor="#2E7D5B", $fontColor="#FFFFFF", $borderColor="#1D5039", $legendText="Автоматическое переключение")
+AddElementTag("failover_manual", $bgColor="#B07C3F", $fontColor="#FFFFFF", $borderColor="#7A5424", $legendText="Переключение с ручным подтверждением")
+AddElementTag("degraded", $bgColor="#6B4A8C", $fontColor="#FFFFFF", $borderColor="#452F5C", $legendText="Degradation Mode — переезд невозможен")
+
+AddRelTag("auto", $textColor="#2E7D5B", $lineColor="#2E7D5B", $legendText="Автоматически, RTO 5 мин")
+AddRelTag("manual", $textColor="#B07C3F", $lineColor="#B07C3F", $lineStyle=DashedLine(), $legendText="Ручное подтверждение, RTO 15 мин")
+AddRelTag("blocked", $textColor="#8C4A4A", $lineColor="#8C4A4A", $lineStyle=DottedLine(), $legendText="Переключение запрещено")
+
+Deployment_Node(edge, "Точки присутствия — Anycast", "Глобальный уровень") {
+    Container(gslb, "GSLB + проверки состояния", "Балансировщик", "Обнаружение отказа региона по потере кворума проверок, < 1 мин", $tags="failover_auto")
+    Container(waf_edge, "WAF и защита от DDoS", "Edge", "Фильтрация на границе", $tags="failover_auto")
+}
+
+Deployment_Node(sg_region, "Cloud Region: Singapore", "Обслуживает SG, MY, TH, PH") {
+    Deployment_Node(sg_az1, "Зона доступности A") {
+        Container(sg_gw1, "API Gateway", "Go", "Не менее 3 экземпляров", $tags="failover_auto")
+        ContainerDb(sg_pg_primary, "PostgreSQL — основной", "Patroni", "Единственный писатель для рынков региона", $tags="spof")
+        ContainerQueue(sg_kafka1, "Kafka broker", "Kafka", "Партиции реплицированы по зонам", $tags="failover_auto")
+    }
+    Deployment_Node(sg_az2, "Зона доступности B") {
+        Container(sg_gw2, "API Gateway", "Go", "Резерв", $tags="failover_auto")
+        ContainerDb(sg_pg_sync, "PostgreSQL — синхронная реплика", "Patroni", "RPO = 0, повышение за < 1 мин", $tags="failover_auto")
+        ContainerQueue(sg_kafka2, "Kafka broker", "Kafka", "Реплики партиций", $tags="failover_auto")
+    }
+    Deployment_Node(sg_az3, "Зона доступности C") {
+        Container(sg_gw3, "API Gateway", "Go", "Резерв", $tags="failover_auto")
+        ContainerQueue(sg_kafka3, "Kafka broker", "Kafka", "Кворум", $tags="failover_auto")
+    }
+}
+
+Deployment_Node(id_region, "Cloud Region: Jakarta", "Обслуживает ID. Парный регион для Singapore") {
+    Container(id_gw, "API Gateway", "Go", "Multi-AZ", $tags="failover_auto")
+    ContainerDb(id_pg, "PostgreSQL", "Patroni", "Данные ID + асинхронная реплика рынков Singapore", $tags="failover_manual")
+}
+
+Deployment_Node(br_region, "Cloud Region: São Paulo", "Обслуживает BR, AR, CL, CO. Парного региона нет") {
+    Container(br_gw, "API Gateway", "Go", "Multi-AZ", $tags="failover_auto")
+    ContainerDb(br_pg, "PostgreSQL", "Patroni", "Данные рынков Латинской Америки", $tags="degraded")
+}
+
+Deployment_Node(ru_region, "Cloud Region: ru-central1", "Обслуживает RU. Вывоз данных запрещён 152-ФЗ") {
+    Container(ru_gw, "API Gateway", "Go", "Multi-AZ", $tags="failover_auto")
+    ContainerDb(ru_pg, "PostgreSQL", "Patroni", "Данные рынка RU", $tags="degraded")
+}
+
+Deployment_Node(global_ctl, "Глобальный контур управления", "Реплицируется во все регионы") {
+    Container(iam, "IAM", "Keycloak", "При недоступности — работа по кэшу ключей на точке присутствия", $tags="spof")
+    Container(tenant_reg, "Tenant Registry", "Go", "Определяет Home Region. Состояние восстанавливается из уплотняемого топика", $tags="spof")
+}
+
+Deployment_Node(sre_node, "Дежурная смена", "SRE") {
+    Container(oncall, "Дежурный SRE", "Человек", "Подтверждает переезд рынка. Переезд шарда не должен запускаться от кратковременного разрыва связности", $tags="failover_manual")
+}
+
+' === Обнаружение ===
+Rel(gslb, sg_gw1, "Проверка состояния каждые 10 с", $tags="auto")
+Rel(gslb, id_gw, "Проверка состояния каждые 10 с", $tags="auto")
+Rel(gslb, br_gw, "Проверка состояния каждые 10 с", $tags="auto")
+Rel(gslb, ru_gw, "Проверка состояния каждые 10 с", $tags="auto")
+
+' === Переключение внутри региона ===
+Rel(sg_pg_primary, sg_pg_sync, "Синхронная репликация. Повышение реплики при отказе основного", $tags="auto")
+Rel(sg_gw1, sg_gw2, "Трафик перераспределяется на оставшиеся зоны", $tags="auto")
+
+' === Переезд рынка ===
+Rel(sg_pg_primary, id_pg, "Асинхронная репликация рынков без жёсткой локализации", $tags="manual")
+Rel(gslb, oncall, "Уведомление об отказе региона", $tags="manual")
+Rel(oncall, gslb, "Подтверждение переезда Market в парный регион, RTO 15 мин", $tags="manual")
+
+' === Запреты ===
+Rel(ru_pg, sg_pg_primary, "ЗАПРЕЩЕНО 152-ФЗ.\nПри отказе региона — Degradation Mode: приём Order сохраняется,\nSurge и фрод-скоринг отключаются", $tags="blocked")
+Rel(br_pg, sg_pg_primary, "Парного региона нет: 300 мс.\nDegradation Mode; холодный перенос при аварии дольше 4 ч", $tags="blocked")
+
+' === Глобальные зависимости ===
+Rel(waf_edge, iam, "Проверка токена. При недоступности — кэш ключей подписи", $tags="auto")
+Rel(waf_edge, tenant_reg, "Market → Home Region", $tags="auto")
+
+SHOW_LEGEND()
+@enduml

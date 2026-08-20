@@ -1,0 +1,78 @@
+@startuml As_Is_C2_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Диаграмма контейнеров (C2). GoFuture As-Is — исходное состояние\nЕдиная кодовая база Django, одна PostgreSQL на все домены, ручное масштабирование
+
+AddElementTag("bottleneck", $bgColor="#8C6A4A", $fontColor="#FFFFFF", $borderColor="#5C4630", $legendText="Узкое место, блокирующее целевые показатели")
+
+Person(passenger, "Пассажир", "Заказывает поездки")
+Person(driver, "Водитель", "Принимает заказы и получает выплаты")
+Person(manager, "Корпоративный менеджер", "Управляет счетами")
+Person(sre_engineer, "SRE-инженер", "Масштабирует систему вручную по алертам")
+
+System_Boundary(go_future_system, "GoFuture Platform") {
+    Container(web_passenger, "Пассажирское приложение", "iOS / Android / Huawei", "Нативное приложение")
+    Container(web_driver, "Водительское приложение", "iOS / Android / Huawei", "Нативное приложение")
+    Container(web_portal, "Корпоративный веб-портал", "React / Django", "Управление заказами")
+    Container(admin_portal, "Админ-панель", "Django Admin", "Управление выплатами")
+
+    Container(app_monolith, "GoFuture Monolith", "Django", "Девять доменов в одной кодовой базе. Сборка более 30 минут", $tags="bottleneck")
+    ContainerDb(db_main, "Основная БД", "PostgreSQL RDS", "Все домены обращаются напрямую, включая чужие таблицы", $tags="bottleneck")
+    ContainerDb(db_cache, "Кеш", "Redis", "Кеширование данных")
+    ContainerDb(db_search, "Поисковый индекс", "Elasticsearch", "Геопоиск водителей")
+
+    ContainerQueue(mq_broker, "Брокер сообщений", "RabbitMQ", "Очередь задач Celery. Истории событий не хранит")
+    Container(app_worker, "Воркеры фоновых задач", "Celery", "Асинхронные задачи")
+
+    Container(monitoring, "Prometheus", "Метрики", "Базовая настройка, трассировки нет", $tags="bottleneck")
+    Container(grafana, "Grafana", "Дашборды", "Визуализация метрик")
+    Container(loki, "Loki", "Логи", "Агрегация логов")
+    Container(alert_manager, "Alertmanager", "Алертинг", "Уведомления дежурным")
+
+    Container(jenkins, "Jenkins", "CI/CD", "Сборка и деплой монолита целиком")
+    Container(analytics_engine, "Analytics Engine", "Spark / Flink", "Пакетная обработка")
+    ContainerDb(analytics_db, "Analytics DB", "ClickHouse", "Аналитические данные")
+    Container(datalens, "DataLens", "BI", "Отчётность")
+}
+
+System_Ext(yandex_pay, "Яндекс Пэй", "Платёжный шлюз")
+System_Ext(yandex_maps, "Яндекс Карты", "Картографический сервис")
+System_Ext(push_providers, "FCM / APNs / Huawei Push Kit", "Push-уведомления")
+System_Ext(bank_api, "API банка", "Банковские выплаты")
+
+Rel(passenger, web_passenger, "Использует")
+Rel(driver, web_driver, "Использует")
+Rel(manager, web_portal, "Использует")
+Rel(sre_engineer, alert_manager, "Получает алерт и масштабирует вручную")
+
+Rel(web_passenger, app_monolith, "HTTP/REST")
+Rel(web_driver, app_monolith, "HTTP/REST")
+Rel(web_portal, app_monolith, "HTTP/REST")
+Rel(admin_portal, app_monolith, "HTTP/REST")
+
+Rel(app_monolith, db_main, "Чтение и запись всех доменов", "ORM и прямой SQL")
+Rel(app_monolith, db_cache, "Кеширование")
+Rel(app_monolith, db_search, "Геопоиск водителей")
+Rel(app_monolith, mq_broker, "Постановка задач", "AMQP")
+Rel(app_worker, mq_broker, "Получение задач", "AMQP")
+Rel(app_worker, db_main, "Чтение и запись", "ORM")
+
+Rel(app_monolith, yandex_pay, "Платежи", "HTTPS")
+Rel(app_monolith, yandex_maps, "Геоданные", "HTTPS")
+Rel(app_worker, push_providers, "Уведомления", "HTTPS")
+Rel(app_worker, bank_api, "Выплаты", "HTTPS")
+
+Rel(app_monolith, monitoring, "Метрики", "Prometheus")
+Rel(db_main, monitoring, "Метрики БД", "PostgreSQL Exporter")
+Rel(mq_broker, monitoring, "Метрики очередей", "RabbitMQ Exporter")
+Rel(monitoring, grafana, "Данные дашбордов", "PromQL")
+Rel(monitoring, alert_manager, "Правила алертов")
+Rel(app_monolith, loki, "Логи")
+
+Rel(jenkins, app_monolith, "Деплой целиком", "Docker")
+Rel(app_monolith, analytics_engine, "События", "AMQP")
+Rel(analytics_engine, analytics_db, "ETL")
+Rel(analytics_db, datalens, "SQL")
+
+SHOW_LEGEND()
+@enduml

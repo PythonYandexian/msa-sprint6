@@ -1,0 +1,191 @@
+@startuml To_Be_C2_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Диаграмма контейнеров (C2). GoFuture To-Be — целевая архитектура на конец года\nс механизмом обеспечения обратной совместимости
+
+AddElementTag("legacy", $bgColor="#8C6A4A", $fontColor="#FFFFFF", $borderColor="#5C4630", $legendText="Остаток монолита — демонтируется после волны 5")
+AddElementTag("migration", $bgColor="#B07C3F", $fontColor="#FFFFFF", $borderColor="#7A5424", $legendText="Механизм миграции и обратной совместимости")
+AddElementTag("platform", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Платформенный контекст")
+AddRelTag("cdc", $textColor="#B07C3F", $lineColor="#B07C3F", $lineStyle=DashedLine(), $legendText="Поток миграции данных (CDC) и путь отката")
+AddRelTag("event", $textColor="#5C8A3C", $lineColor="#5C8A3C", $legendText="Асинхронное взаимодействие через доменные события")
+
+Person(passenger, "Passenger", "Заказывает и оплачивает поездки")
+Person(driver, "Driver", "Принимает заказы, получает Payout")
+Person(manager, "Менеджер Account", "Управляет корпоративными поездками")
+Person(tenant_admin, "Администратор Tenant", "Управляет партнёрским контуром")
+
+System_Boundary(gofuture, "GoFuture Platform") {
+
+  Container(gateway, "API Gateway / Strangler Facade", "Go", "Единая точка входа. Маршрутизирует запрос по правилу маршрута в монолит или в выделенный сервис. Держит замороженный контракт /v1 и актуальный /v2", $tags="migration")
+
+  System_Boundary(platform_ctx, "Платформенный контекст") {
+    Container(iam, "IAM", "Keycloak", "Аутентификация, SSO, realm на каждый Tenant", $tags="platform")
+    Container(tenant_registry, "Tenant Registry", "Go", "Реестр Tenant, Market и их Home Region", $tags="platform")
+    Container(config, "Config / Feature Flags", "Go", "Конфигурация по Tenant и Market", $tags="platform")
+    Container(schema_registry, "Schema Registry", "Confluent", "Схемы Protobuf, контроль совместимости", $tags="platform")
+  }
+
+  System_Boundary(booking_ctx, "Booking (волна 4)") {
+    Container(order_svc, "Order", "Go", "Жизненный цикл заявки до назначения водителя")
+    Container(matching_svc, "Matching", "Go", "Подбор водителя с ожиданием подходящего вместо ближайшего")
+    Container(trip_svc, "Trip", "Go", "Жизненный цикл поездки от подачи до высадки")
+    ContainerDb(booking_db, "Booking Store", "PostgreSQL", "Order, Trip, история подборов")
+  }
+
+  System_Boundary(driver_ctx, "Driver (волна 3)") {
+    Container(driver_profile, "Driver Profile", "Python", "Профиль, документы, верификация")
+    Container(driver_state, "Driver State", "Go", "Смена, доступность, блокировки")
+    ContainerDb(driver_db, "Driver Store", "PostgreSQL", "Профили и состояния")
+  }
+
+  System_Boundary(geo_ctx, "Geography (волны 1 и 3)") {
+    Container(geo_svc, "Geo", "Python", "Маршруты, ETA, адаптер картографических провайдеров")
+    Container(location_ingest, "Location Ingest", "Go", "Приём телеметрии водителей, до 200 тыс. событий/с на регион")
+    ContainerDb(geo_index, "Geo Index", "Elasticsearch", "Гео-индекс водителей по Geo Zone")
+  }
+
+  System_Boundary(pricing_ctx, "Pricing (волна 2)") {
+    Container(fare_svc, "Fare", "Python", "Расчёт Fare и Driver Earning")
+    Container(surge_svc, "Surge", "Python", "Множитель по Geo Zone в реальном времени")
+    ContainerDb(pricing_cache, "Pricing Cache", "Redis", "Правила и актуальные коэффициенты")
+  }
+
+  System_Boundary(billing_ctx, "Billing (волна 5)") {
+    Container(saga_orch, "Payment Saga Orchestrator", "Python", "Оркестрация денежного контура, pivot — CAPTURE_PAYMENT")
+    Container(payment_svc, "Payment", "Python", "Входящие платежи от Passenger и Account")
+    Container(payout_svc, "Payout", "Python", "Выплаты Driver через банковские API")
+    Container(ledger_svc, "Ledger", "Python", "Двойная запись, источник истины по остаткам")
+    ContainerDb(ledger_db, "Ledger Store", "PostgreSQL", "Проводки и балансы, строгая согласованность")
+  }
+
+  System_Boundary(notification_ctx, "Notification (волна 1)") {
+    Container(notification_svc, "Notification", "Python", "Правила и шаблоны уведомлений")
+    Container(push_gateway, "Push Gateway", "Go", "Адаптеры FCM, APNs, Huawei Push Kit")
+  }
+
+  System_Boundary(fraud_ctx, "Fraud (волна 3)") {
+    Container(fraud_svc, "Fraud Scoring", "Python", "Оценка риска, правила и ML-модели")
+  }
+
+  System_Boundary(analytics_ctx, "Analytics (волна 1)") {
+    Container(flink, "Stream Processing", "Flink", "Surge, детектирование Hot Zone, обогащение событий")
+    ContainerDb(clickhouse, "Analytics Store", "ClickHouse", "Аналитические данные и история")
+    Container(datalens, "DataLens", "BI", "Отчётность")
+  }
+
+  ContainerQueue(kafka, "Event Platform", "Kafka", "Кластер на каждый Cloud Region. Топик на агрегат, ключ — идентификатор агрегата")
+
+  System_Boundary(observability_ctx, "Наблюдаемость (волна 0)") {
+    Container(otel, "OpenTelemetry Collector", "OTel", "Сбор трассировок и метрик со всех сервисов", $tags="platform")
+    Container(tempo, "Tempo", "Хранилище трассировок", "Распределённая трассировка пути запроса через сервисы", $tags="platform")
+    Container(prometheus, "Prometheus", "Метрики", "Метрики сервисов, инфраструктуры и потока событий", $tags="platform")
+    Container(loki, "Loki", "Логи", "Логи связаны с трассировками по correlation_id", $tags="platform")
+    Container(alertmanager, "Alertmanager", "Алертинг", "Правила по скорости расходования бюджета ошибок", $tags="platform")
+    Container(thanos, "Thanos", "Агрегация метрик", "Единый обзор поверх всех Cloud Region", $tags="platform")
+    Container(grafana, "Grafana", "Дашборды", "Бизнес-метрики, поток событий, RED, USE", $tags="platform")
+  }
+
+  System_Boundary(legacy_ctx, "Остаток монолита — сокращается волна за волной") {
+    Container(monolith, "GoFuture Monolith", "Django", "Домены, ещё не выделенные текущей волной. Не изменяется в ходе миграции", $tags="legacy")
+    ContainerDb(monolith_db, "Monolith DB", "PostgreSQL", "Таблицы невыделенных доменов", $tags="legacy")
+    Container(cdc, "CDC Connector", "Debezium", "Перенос данных монолит → сервис и обратный поток как путь отката", $tags="migration")
+  }
+}
+
+System_Ext(payment_provider, "Платёжные провайдеры", "Яндекс Пэй и локальные шлюзы Market")
+System_Ext(bank_api, "Банковские API", "Выплаты водителям")
+System_Ext(maps, "Картографические провайдеры", "Яндекс Карты и локальные сервисы Market")
+System_Ext(push_providers, "FCM / APNs / Huawei Push Kit", "Доставка push-уведомлений")
+
+' === Клиенты ===
+Rel(passenger, gateway, "Заказ и оплата поездки", "HTTPS /v1, /v2")
+Rel(driver, gateway, "Смена, заказы, координаты", "HTTPS /v1, /v2")
+Rel(manager, gateway, "Корпоративные поездки и счета", "HTTPS")
+Rel(tenant_admin, gateway, "Управление контуром Tenant", "HTTPS")
+
+' === Механизм обратной совместимости ===
+Rel(gateway, monolith, "Запросы к невыделенным доменам. Маршрут снимается волна за волной", "HTTP/REST /v1", $tags="migration")
+Rel(gateway, order_svc, "Выделенные маршруты (ACL внутри сервиса)", "HTTP/REST", $tags="migration")
+Rel(gateway, iam, "Проверка токена, определение Tenant и Market")
+Rel(gateway, tenant_registry, "Определение Home Region по Market")
+Rel(monolith, monolith_db, "Чтение и запись", "ORM")
+Rel(cdc, monolith_db, "Захват изменений с реплики", "logical replication", $tags="cdc")
+Rel(cdc, kafka, "Поток изменений в топики миграции", $tags="cdc")
+Rel(kafka, booking_db, "Наполнение хранилища выделяемого сервиса", $tags="cdc")
+Rel(cdc, monolith, "Обратный поток на время фазы отката", $tags="cdc")
+
+' === Booking ===
+Rel(gateway, trip_svc, "Управление поездкой", "HTTP/REST")
+Rel(order_svc, booking_db, "Чтение и запись")
+Rel(trip_svc, booking_db, "Чтение и запись")
+Rel(order_svc, kafka, "OrderCreated, OrderMatched, OrderCancelled", $tags="event")
+Rel(trip_svc, kafka, "TripStarted, TripCompleted, TripCancelled", $tags="event")
+Rel(kafka, matching_svc, "Подписка на OrderCreated", $tags="event")
+Rel(matching_svc, geo_index, "Поиск кандидатов по Geo Zone")
+Rel(matching_svc, driver_state, "Проверка доступности водителя", "gRPC")
+Rel(matching_svc, kafka, "OrderMatched", $tags="event")
+
+' === Driver и Geography ===
+Rel(driver_profile, driver_db, "Чтение и запись")
+Rel(driver_state, driver_db, "Чтение и запись")
+Rel(driver_state, kafka, "DriverStateChanged", $tags="event")
+Rel(gateway, location_ingest, "Телеметрия водителя", "gRPC stream")
+Rel(location_ingest, kafka, "DriverLocationUpdated, ключ — Geo Zone", $tags="event")
+Rel(location_ingest, geo_index, "Обновление гео-индекса")
+Rel(geo_svc, maps, "Маршруты и ETA", "HTTPS")
+Rel(order_svc, geo_svc, "Маршрут и ETA", "gRPC")
+
+' === Pricing ===
+Rel(order_svc, fare_svc, "Расчёт Fare", "gRPC")
+Rel(fare_svc, pricing_cache, "Правила и коэффициенты")
+Rel(kafka, flink, "DriverLocationUpdated, OrderCreated", $tags="event")
+Rel(flink, kafka, "SurgeUpdated, HotZoneDetected", $tags="event")
+Rel(kafka, surge_svc, "Подписка на SurgeUpdated", $tags="event")
+Rel(surge_svc, pricing_cache, "Публикация актуального Surge")
+
+' === Billing ===
+Rel(kafka, saga_orch, "TripCompleted запускает денежную сагу", $tags="event")
+Rel(saga_orch, payment_svc, "AUTHORIZE, CAPTURE, VOID", "gRPC")
+Rel(saga_orch, fraud_svc, "FRAUD_CHECK", "gRPC")
+Rel(saga_orch, payout_svc, "ACCRUE, SETTLE", "gRPC")
+Rel(payment_svc, ledger_svc, "Проводка, идемпотентный ключ", "gRPC")
+Rel(payout_svc, ledger_svc, "Проводка, идемпотентный ключ", "gRPC")
+Rel(ledger_svc, ledger_db, "Двойная запись")
+Rel(payment_svc, payment_provider, "Списание и возврат", "HTTPS")
+Rel(payout_svc, bank_api, "Перевод водителю", "HTTPS")
+Rel(payment_svc, kafka, "PaymentAuthorized, PaymentCaptured, PaymentFailed", $tags="event")
+
+' === Notification и Fraud ===
+Rel(kafka, notification_svc, "Подписка на события жизненного цикла", $tags="event")
+Rel(notification_svc, push_gateway, "Запрос на доставку", "gRPC")
+Rel(push_gateway, push_providers, "Отправка уведомления", "HTTPS")
+Rel(kafka, fraud_svc, "Поток событий для скоринга", $tags="event")
+
+' === Analytics ===
+Rel(flink, clickhouse, "Предагрегированные данные")
+Rel(clickhouse, datalens, "Запросы отчётности", "SQL")
+
+' === Общая инфраструктура ===
+Rel(schema_registry, kafka, "Контроль совместимости схем Protobuf")
+Rel(config, surge_svc, "Параметры Market и Tenant")
+
+' === Наблюдаемость: обязательна для каждого сервиса через шаблон ===
+Rel(gateway, otel, "Трассировки и метрики", "OTLP")
+Rel(order_svc, otel, "Трассировки и метрики", "OTLP")
+Rel(trip_svc, otel, "Трассировки и метрики", "OTLP")
+Rel(location_ingest, otel, "Трассировки и метрики", "OTLP")
+Rel(saga_orch, otel, "Состояние саг, длительность шагов", "OTLP")
+Rel(monolith, otel, "Трассировки монолита на время миграции", "OTLP")
+Rel(otel, tempo, "Трассировки")
+Rel(otel, prometheus, "Метрики")
+Rel(kafka, prometheus, "Задержка потребителей, состояние партиций", "Kafka Exporter")
+Rel(order_svc, loki, "Логи с correlation_id")
+Rel(saga_orch, loki, "Логи с correlation_id")
+Rel(prometheus, alertmanager, "Правила по скорости расходования бюджета ошибок")
+Rel(prometheus, thanos, "Метрики региона")
+Rel(thanos, grafana, "Единый обзор по всем Cloud Region", "PromQL")
+Rel(tempo, grafana, "Трассировки")
+Rel(loki, grafana, "Логи")
+
+SHOW_LEGEND()
+@enduml

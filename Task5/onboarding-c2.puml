@@ -1,0 +1,99 @@
+@startuml Onboarding_C2_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Диаграмма контейнеров (C2). Потоки данных процесса Tenant Onboarding\nТехническое подключение партнёра: целевое время — до 4 часов без участия инженера
+
+AddElementTag("orchestration", $bgColor="#2E7D5B", $fontColor="#FFFFFF", $borderColor="#1D5039", $legendText="Оркестрация онбординга")
+AddElementTag("provisioned", $bgColor="#B07C3F", $fontColor="#FFFFFF", $borderColor="#7A5424", $legendText="Создаётся в ходе онбординга")
+AddElementTag("existing", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Существующие компоненты платформы")
+
+AddRelTag("step", $textColor="#2E7D5B", $lineColor="#2E7D5B", $legendText="Шаг саги онбординга")
+AddRelTag("event", $textColor="#5C8A3C", $lineColor="#5C8A3C", $lineStyle=DashedLine(), $legendText="Публикация события о новом Tenant")
+
+Person(platform_admin, "Platform Admin", "Принимает заявку партнёра,\nзапускает подключение")
+Person(new_tenant_admin, "Tenant Admin нового партнёра", "Получает доступ по завершении")
+
+System_Boundary(platform, "GoFuture Platform") {
+
+    Container(onboarding_svc, "Onboarding Orchestrator", "Go", "Сага подключения партнёра.\nКаждый шаг идемпотентен, при отказе — компенсация\nи полная очистка созданных ресурсов", $tags="orchestration")
+
+    Container(tenant_registry, "Tenant Registry", "Go", "Шаг 1: запись Tenant, привязка Market → Home Region,\nкласс отказоустойчивости, тарифный план", $tags="existing")
+
+    Container(iam, "IAM", "Keycloak", "Шаг 2: создание realm, ролей, первой учётной записи\nадминистратора и клиента партнёрского API", $tags="existing")
+
+    Container(provisioner, "Storage Provisioner", "Terraform / Operator", "Шаг 3: создание отдельных хранилищ Billing и PII\nв Home Region партнёра", $tags="orchestration")
+
+    Container(config_svc, "Config", "Go", "Шаг 4: подключение локальных провайдеров Market,\nтарифные правила, фича-флаги", $tags="existing")
+
+    Container(mesh_ctl, "Mesh / NetworkPolicy", "Istio", "Шаг 5: политики доступа к новым хранилищам", $tags="existing")
+
+    Container(smoke, "Smoke Test Runner", "Go", "Шаг 6: сквозная проверка — заказ, подбор,\nпоездка, платёж в контуре партнёра", $tags="orchestration")
+
+    Container(obs_provisioner, "Observability Provisioner", "Go", "Шаг 7: дашборд партнёра, бюджет ошибок,\nквоты и учёт потребления", $tags="orchestration")
+
+    ContainerQueue(kafka, "Kafka", "Событийная платформа", "TenantProvisioned, MarketActivated —\nреплицируются во все Cloud Region", $tags="existing")
+
+    System_Boundary(created, "Ресурсы, создаваемые для партнёра") {
+        Container(realm_new, "Realm партнёра", "Keycloak realm", "Изолированное пространство пользователей", $tags="provisioned")
+        ContainerDb(billing_new, "Billing Store партнёра", "PostgreSQL", "Отдельная база: Payment, Payout, Ledger", $tags="provisioned")
+        ContainerDb(pii_new, "PII Store партнёра", "PostgreSQL", "Отдельная база, ключ шифрования в Vault", $tags="provisioned")
+        Container(dashboard_new, "Дашборд партнёра", "Grafana", "Показатели только своего контура", $tags="provisioned")
+        Container(quota_new, "Квота партнёрского API", "Rate limiter", "Ограничение частоты по tenant_id", $tags="provisioned")
+    }
+
+    Container(vault, "Vault", "HashiCorp Vault", "Ключи шифрования и учётные данные БД\nна каждого Tenant", $tags="existing")
+}
+
+System_Ext(local_payment, "Локальный платёжный провайдер Market", "Подключается на шаге 4")
+System_Ext(local_maps, "Локальный картографический провайдер Market", "Подключается на шаге 4")
+
+' === Запуск ===
+Rel(platform_admin, onboarding_svc, "Заявка: название, Market, тарифный план", "HTTPS", $tags="step")
+
+' === Шаги саги ===
+Rel(onboarding_svc, tenant_registry, "1. Регистрация Tenant, привязка Market → Home Region", $tags="step")
+Rel(onboarding_svc, iam, "2. Создание realm, ролей, учётных записей", $tags="step")
+Rel(iam, realm_new, "Создаёт", $tags="step")
+Rel(onboarding_svc, provisioner, "3. Запрос на выделение хранилищ", $tags="step")
+Rel(provisioner, billing_new, "Создаёт базу и учётные данные", $tags="step")
+Rel(provisioner, pii_new, "Создаёт базу и учётные данные", $tags="step")
+Rel(provisioner, vault, "Регистрирует ключ шифрования Tenant", $tags="step")
+Rel(onboarding_svc, config_svc, "4. Провайдеры Market, тарифы, фича-флаги", $tags="step")
+Rel(config_svc, local_payment, "Проверка учётных данных провайдера", $tags="step")
+Rel(config_svc, local_maps, "Проверка учётных данных провайдера", $tags="step")
+Rel(onboarding_svc, mesh_ctl, "5. Политики доступа к новым хранилищам", $tags="step")
+Rel(onboarding_svc, smoke, "6. Сквозная проверка контура партнёра", $tags="step")
+Rel(smoke, billing_new, "Тестовый платёж и его откат", $tags="step")
+Rel(smoke, realm_new, "Проверка входа и изоляции: пользователь A не видит данные B", $tags="step")
+Rel(onboarding_svc, obs_provisioner, "7. Наблюдаемость и квоты", $tags="step")
+Rel(obs_provisioner, dashboard_new, "Создаёт дашборд и бюджет ошибок", $tags="step")
+Rel(obs_provisioner, quota_new, "Устанавливает квоту по тарифному плану", $tags="step")
+
+' === Публикация результата ===
+Rel(tenant_registry, kafka, "TenantProvisioned, MarketActivated", $tags="event")
+Rel(kafka, config_svc, "Оповещение всех контекстов о новом Tenant", $tags="event")
+Rel(kafka, mesh_ctl, "Реплицируется во все Cloud Region", $tags="event")
+
+' === Завершение ===
+Rel(onboarding_svc, new_tenant_admin, "Учётные данные администратора и ключи API", "Защищённый канал", $tags="step")
+Rel(new_tenant_admin, realm_new, "Первый вход, настройка своих пользователей")
+
+note bottom of onboarding_svc
+  **Онбординг — это сага, а не сценарий**
+
+  Шаги 1–7 создают ресурсы в разных системах:
+  реестр, IAM, СУБД, Vault, сеть, мониторинг.
+  Частично выполненное подключение оставляет
+  «сиротские» базы и realm, за которые платит
+  платформа.
+
+  Каждый шаг идемпотентен и имеет компенсацию.
+  Отказ на любом шаге приводит к полной очистке.
+
+  **Tenant Onboarding — часы.**
+  **Market Launch — недели**, и это юридический
+  и коммерческий процесс, а не инфраструктурный.
+end note
+
+SHOW_LEGEND()
+@enduml
