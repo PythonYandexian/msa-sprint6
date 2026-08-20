@@ -1,0 +1,21 @@
+# Secrets and local state
+.env
+*.session
+state.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# IDE / tooling
+.idea/
+.codegraph/
+
+# OS
+.DS_Store
+Thumbs.db
