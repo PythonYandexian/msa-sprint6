@@ -1,0 +1,79 @@
+@startuml Geo_Routing_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Схема геомаршрутизации\nДва уровня: подключение по географии, выбор данных по Market
+
+AddElementTag("edge", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Уровень 1 — подключение по географии (IP уместен)")
+AddElementTag("routing", $bgColor="#2E7D5B", $fontColor="#FFFFFF", $borderColor="#1D5039", $legendText="Уровень 2 — маршрутизация по Market (IP не участвует)")
+AddElementTag("region", $bgColor="#7A5EA8", $fontColor="#FFFFFF", $borderColor="#523F70", $legendText="Home Region")
+
+AddRelTag("l1", $textColor="#4B7BA8", $lineColor="#4B7BA8", $legendText="Уровень 1: подключение по географии, IP уместен")
+AddRelTag("l2", $textColor="#2E7D5B", $lineColor="#2E7D5B", $legendText="Уровень 2: маршрутизация по Market, IP не участвует")
+AddRelTag("wrong", $textColor="#8C4A4A", $lineColor="#8C4A4A", $lineStyle=DottedLine(), $legendText="Маршрут, который дала бы маршрутизация по IP — неверный")
+
+Person(driver_roaming, "Driver в роуминге", "Водитель рынка MY, физически у границы с SG.\nIP принадлежит сингапурскому оператору")
+Person(passenger_local, "Passenger", "Обычный пользователь рынка ID")
+
+System_Boundary(edge_layer, "Уровень 1. Точки присутствия") {
+    Container(anycast, "Anycast + GSLB", "Глобальный балансировщик", "Направляет TCP-соединение в ближайшую точку присутствия\nпо результатам проверок состояния", $tags="edge")
+    Container(pop_sg, "Точка присутствия: Сингапур", "Edge", "Терминирование TLS, WAF, ограничение частоты запросов", $tags="edge")
+    Container(pop_id, "Точка присутствия: Джакарта", "Edge", "Терминирование TLS, WAF, ограничение частоты запросов", $tags="edge")
+    Container(geodns, "GeoDNS", "DNS", "Второй эшелон при недоступности Anycast.\nTTL делает его непригодным как основной механизм", $tags="edge")
+}
+
+System_Boundary(routing_layer, "Уровень 2. Определение Home Region") {
+    Container(market_resolver, "Market Resolver", "Go — модуль точки присутствия", "Извлекает Market из токена доступа.\nДля партнёрских API — из Tenant Registry по tenant_id.\nДля неаутентифицированных запросов — приближение по IP", $tags="routing")
+    Container(tenant_registry, "Tenant Registry", "Go", "Привязка Market → Home Region.\nРеплицируется во все регионы", $tags="routing")
+    Container(iam_keys, "Кэш ключей IAM", "Локальный кэш", "Проверка подписи токена без обращения к IAM.\nПозволяет работать при недоступности IAM", $tags="routing")
+}
+
+System_Boundary(regions, "Home Region") {
+    Container(gw_sg, "API Gateway — Singapore", "Go", "Обслуживает Market: SG, MY, TH, PH", $tags="region")
+    Container(gw_id, "API Gateway — Jakarta", "Go", "Обслуживает Market: ID", $tags="region")
+    Container(gw_br, "API Gateway — São Paulo", "Go", "Обслуживает Market: BR, AR, CL, CO", $tags="region")
+    Container(gw_ru, "API Gateway — ru-central1", "Go", "Обслуживает Market: RU", $tags="region")
+}
+
+' === Уровень 1 ===
+Rel(driver_roaming, anycast, "Подключение", "HTTPS", $tags="l1")
+Rel(passenger_local, anycast, "Подключение", "HTTPS", $tags="l1")
+Rel(anycast, pop_sg, "Ближайшая точка присутствия по IP", $tags="l1")
+Rel(anycast, pop_id, "Ближайшая точка присутствия по IP", $tags="l1")
+Rel(anycast, geodns, "Резервный механизм при недоступности Anycast", $tags="l1")
+
+' === Уровень 2 ===
+Rel(pop_sg, market_resolver, "Определение Market запроса", $tags="l2")
+Rel(pop_id, market_resolver, "Определение Market запроса", $tags="l2")
+Rel(market_resolver, iam_keys, "Проверка подписи токена", $tags="l2")
+Rel(market_resolver, tenant_registry, "Market → Home Region", $tags="l2")
+
+Rel(market_resolver, gw_sg, "Market = SG, MY, TH, PH", $tags="l2")
+Rel(market_resolver, gw_id, "Market = ID", $tags="l2")
+Rel(market_resolver, gw_br, "Market = BR, AR, CL, CO", $tags="l2")
+Rel(market_resolver, gw_ru, "Market = RU", $tags="l2")
+
+' === Контрпример ===
+Rel(pop_sg, gw_sg, "Маршрутизация по IP отправила бы водителя рынка MY\nв регион по его сингапурскому адресу.\nЕго данных там нет — запись потеряна или попала в чужую юрисдикцию", $tags="wrong")
+
+note right of market_resolver
+  **Почему не по IP**
+
+  Физическое положение запроса и принадлежность
+  данных — разные вещи:
+
+  • водитель у границы получает адрес то одного
+    оператора, то другого;
+  • пассажир в роуминге выходит через шлюз
+    домашней страны;
+  • менеджер Account находится в командировке.
+
+  Во всех случаях маршрутизация по IP отправит
+  запрос в регион, где данных пользователя нет.
+
+  Последствие серьёзнее промаха по задержке:
+  запись, созданная не в своём Home Region,
+  либо теряется, либо нарушает резидентность.
+end note
+
+SHOW_LEGEND()
+@enduml

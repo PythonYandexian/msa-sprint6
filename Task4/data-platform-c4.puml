@@ -1,0 +1,158 @@
+@startuml Data_Platform_C4_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Диаграмма C4 (уровень контейнеров). Пайплайн данных GoFuture\nСбор из микросервисов → лейкхаус → ML-платформа и BI. Граница юрисдикции разрезает пайплайн
+
+AddElementTag("source", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Источники: доменные сервисы")
+AddElementTag("bronze", $bgColor="#8C6A4A", $fontColor="#FFFFFF", $borderColor="#5C4630", $legendText="Bronze — сырые события, не покидают Home Region")
+AddElementTag("silver", $bgColor="#6E7B8B", $fontColor="#FFFFFF", $borderColor="#49535E", $legendText="Silver — очищенные данные, не покидают Home Region")
+AddElementTag("gold", $bgColor="#B08D3F", $fontColor="#FFFFFF", $borderColor="#7A6024", $legendText="Gold — витрины и признаки")
+AddElementTag("ml", $bgColor="#7A5EA8", $fontColor="#FFFFFF", $borderColor="#523F70", $legendText="ML-платформа")
+AddElementTag("quality", $bgColor="#2E7D5B", $fontColor="#FFFFFF", $borderColor="#1D5039", $legendText="Контроль качества данных")
+AddElementTag("global", $bgColor="#C0392B", $fontColor="#FFFFFF", $borderColor="#7B241C", $legendText="Глобальный контур — только агрегаты и артефакты моделей")
+
+AddRelTag("event", $textColor="#5C8A3C", $lineColor="#5C8A3C", $legendText="Поток доменных событий")
+AddRelTag("batch", $textColor="#B08D3F", $lineColor="#B08D3F", $lineStyle=DashedLine(), $legendText="Пакетная обработка")
+AddRelTag("quality_rel", $textColor="#2E7D5B", $lineColor="#2E7D5B", $lineStyle=DottedLine(), $legendText="Проверка качества и происхождение данных")
+AddRelTag("crossborder", $textColor="#C0392B", $lineColor="#C0392B", $legendText="Пересекает границу региона — только без персональных данных")
+
+Person(analyst, "Tenant Analyst", "Отчётность по своему контуру")
+Person(ds, "Data Scientist", "Обучает и оценивает модели")
+Person(data_eng, "Data-инженер", "Владеет платформой, не владеет качеством датасетов")
+
+System_Boundary(region, "Cloud Region — идентичный контур в каждом из четырёх регионов") {
+
+  System_Boundary(sources, "Источники данных") {
+    Container(services, "22 доменных сервиса", "Go / Python", "Order, Trip, Matching, Driver State,\nLocation Ingest, Fare, Payment, Payout, Ledger…", $tags="source")
+    ContainerQueue(kafka, "Kafka Cluster", "Kafka", "Единственный канал сбора.\nТе же топики и схемы Protobuf, что в Task2", $tags="source")
+    Container(cdc, "CDC Connector", "Debezium", "ВРЕМЕННО: домены, ещё не выделенные из монолита.\nОтключается вместе с последней волной", $tags="source")
+  }
+
+  System_Boundary(ingest, "Приём и очистка") {
+    Container(stream_ingest, "Streaming Ingest", "Flink", "Приём событий в Bronze, дедупликация по event_id", $tags="bronze")
+    ContainerDb(bronze, "Bronze", "Объектное хранилище, Parquet", "Сырые события как есть, append-only.\nПартиционирование по дате и market.\nRetention: 90 суток, телеметрия — 7 суток", $tags="bronze")
+    Container(dq_gate, "Data Quality Gate", "Great Expectations", "Типы, диапазоны, обязательность, уникальность.\nНе прошедшие записи уходят в карантин, а не отбрасываются", $tags="quality")
+    ContainerDb(quarantine, "Quarantine", "Iceberg", "Отбракованные записи с причиной отбраковки.\nМолчаливая потеря данных исключена", $tags="quality")
+    ContainerDb(silver, "Silver", "Iceberg", "Дедуплицированные и валидные данные,\nразрешение поздних событий, обогащение справочниками", $tags="silver")
+  }
+
+  System_Boundary(gold_layer, "Витрины и признаки") {
+    Container(batch_proc, "Batch Processing", "Spark", "Построение витрин и офлайн-признаков", $tags="gold")
+    ContainerDb(clickhouse, "Analytics Store", "ClickHouse", "Витрины BI, разметка tenant_id,\nRow-Level Security по Tenant", $tags="gold")
+    Container(feature_store, "Feature Store", "Feast", "ЕДИНОЕ определение признака.\nДве материализации из одного кода —\nисключает train/serve skew", $tags="ml")
+    ContainerDb(fs_online, "Online Features", "Redis", "Признаки для инференса в реальном времени,\nчтение p99 < 10 мс", $tags="ml")
+    ContainerDb(fs_offline, "Offline Features", "Iceberg", "Признаки на истории.\nСборка выборки с корректностью на момент времени", $tags="ml")
+  }
+
+  System_Boundary(ml_platform, "ML-платформа региона") {
+    Container(training, "Model Training", "Spark / Kubeflow", "Обучение внутри региона: сырые признаки\nне покидают юрисдикцию", $tags="ml")
+    Container(inference, "Model Serving", "KServe", "Инференс в регионе: задержка критична\nдля Surge и фрод-скоринга", $tags="ml")
+    Container(drift, "Drift Monitor", "Evidently", "Дрейф данных и дрейф модели.\nАлерт запускает переобучение", $tags="quality")
+  }
+
+  System_Boundary(consumers, "Потребители предсказаний") {
+    Container(surge_svc, "Surge", "Python", "Динамическое ценообразование", $tags="source")
+    Container(demand, "Demand Forecast", "Python", "НОВЫЙ сервис платформы данных, контекст Analytics.\nПрогноз спроса → перераспределение водителей,\nпредотвращение Hot Zone", $tags="source")
+    Container(fraud_svc, "Fraud Scoring", "Python", "Обнаружение мошенничества", $tags="source")
+  }
+
+  Container(lineage, "Data Lineage", "OpenLineage / Marquez", "Происхождение данных: от витрины к событию-источнику.\nОснова разбора инцидентов качества и удаления данных субъекта", $tags="quality")
+}
+
+System_Boundary(global_plane, "Глобальный контур — над всеми Cloud Region") {
+  ContainerDb(gold_global, "Global Aggregates", "ClickHouse", "Псевдонимизированные агрегаты по Market и Geo Zone.\nПерехода к отдельной записи не существует", $tags="global")
+  Container(model_registry, "Model Registry", "MLflow", "Артефакты моделей и метрики качества.\nДанные сюда не попадают", $tags="global")
+  Container(datalens, "DataLens", "BI", "Отчётность платформы и партнёров", $tags="global")
+  Container(dq_dashboard, "Data Quality SLO", "Grafana", "Свежесть, полнота, объём, доля карантина\nпо каждому датасету", $tags="quality")
+}
+
+' === Сбор ===
+Rel(services, kafka, "Публикация доменных событий.\nПрямой доступ к базам сервисов ЗАПРЕЩЁН", $tags="event")
+Rel(cdc, kafka, "Временный поток из монолита", $tags="event")
+Rel(kafka, stream_ingest, "Подписка на все доменные топики", $tags="event")
+Rel(stream_ingest, bronze, "Запись сырых событий", $tags="event")
+
+' === Качество и очистка ===
+Rel(bronze, dq_gate, "Валидация на переходе Bronze → Silver", $tags="quality_rel")
+Rel(dq_gate, silver, "Прошедшие проверку записи")
+Rel(dq_gate, quarantine, "Отбракованные записи с причиной", $tags="quality_rel")
+Rel(dq_gate, dq_dashboard, "Метрики качества по датасету", $tags="quality_rel")
+
+' === Витрины и признаки ===
+Rel(silver, batch_proc, "Построение витрин и признаков", $tags="batch")
+Rel(batch_proc, clickhouse, "Витрины BI", $tags="batch")
+Rel(batch_proc, fs_offline, "Офлайн-материализация признаков", $tags="batch")
+Rel(kafka, feature_store, "Потоковые признаки через Flink", $tags="event")
+Rel(feature_store, fs_online, "Онлайн-материализация из того же определения")
+Rel(feature_store, fs_offline, "Офлайн-материализация из того же определения")
+
+' === ML ===
+Rel(fs_offline, training, "Обучающая выборка с корректностью на момент времени", $tags="batch")
+Rel(training, model_registry, "Артефакты и метрики модели — без данных", $tags="crossborder")
+Rel(model_registry, inference, "Развёртывание версии модели в регионе", $tags="crossborder")
+Rel(fs_online, inference, "Признаки для предсказания, p99 < 10 мс")
+Rel(inference, surge_svc, "Множитель Surge по Geo Zone", "gRPC")
+Rel(inference, demand, "Прогноз спроса", "gRPC")
+Rel(inference, fraud_svc, "Оценка риска поездки", "gRPC")
+Rel(inference, drift, "Предсказания и фактические исходы", $tags="quality_rel")
+Rel(drift, training, "Алерт о дрейфе запускает переобучение", $tags="quality_rel")
+
+' === Происхождение данных ===
+Rel(stream_ingest, lineage, "Регистрация происхождения", $tags="quality_rel")
+Rel(batch_proc, lineage, "Регистрация происхождения", $tags="quality_rel")
+Rel(feature_store, lineage, "Регистрация происхождения признаков", $tags="quality_rel")
+
+' === Пересечение границы региона ===
+Rel(clickhouse, gold_global, "ТОЛЬКО псевдонимизированные агрегаты", $tags="crossborder")
+Rel(gold_global, datalens, "Запросы отчётности", "SQL")
+Rel(clickhouse, datalens, "Отчётность в пределах Market", "SQL")
+
+' === Люди ===
+Rel(analyst, datalens, "Отчёты в границах своего Tenant")
+Rel(ds, model_registry, "Сравнение версий, продвижение модели")
+Rel(ds, training, "Эксперименты внутри региона")
+Rel(data_eng, dq_dashboard, "Наблюдение за SLO качества")
+Rel(data_eng, lineage, "Разбор инцидентов качества")
+
+note right of gold_global
+  **Граница юрисдикции пересекается ровно дважды**
+
+  1. Агрегаты: ClickHouse → Global Aggregates
+  2. Артефакты моделей: Training → Model Registry
+
+  Ни один из двух потоков не содержит
+  персональных данных.
+
+  Bronze и Silver наружу недоступны — процесс
+  экспорта физически не имеет к ним доступа
+  по сетевой политике, а не по регламенту.
+end note
+
+note right of dq_gate
+  **Карантин, а не отбрасывание**
+
+  Запись, не прошедшая проверку, попадает
+  в quarantine с указанием нарушенного правила.
+
+  Молчаливое отбрасывание даёт витрину, которая
+  выглядит корректной и при этом неполна —
+  худший из возможных исходов, потому что
+  обнаруживается по расхождению бизнес-метрик
+  спустя недели.
+end note
+
+note bottom of services
+  **Владелец качества датасета — команда-владелец сервиса,
+  а не data-инженеры**
+
+  Data-инженеры владеют платформой: приёмом, хранением,
+  вычислением, SLO доступности.
+
+  Смысл поля, допустимые значения и бизнес-правила знает
+  только команда, породившая событие. Возложив качество
+  на data-инженеров, мы получаем формальные проверки типов
+  и ноль семантических.
+end note
+
+SHOW_LEGEND()
+@enduml

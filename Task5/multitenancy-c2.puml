@@ -1,0 +1,114 @@
+@startuml Multitenancy_C2_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Диаграмма контейнеров (C2). Мультитенантная платформа GoFuture\nIAM, гибридная изоляция данных и мониторинг мультитенантного окружения
+
+AddElementTag("iam", $bgColor="#2E7D5B", $fontColor="#FFFFFF", $borderColor="#1D5039", $legendText="IAM и управление доступом")
+AddElementTag("silo", $bgColor="#8C4A4A", $fontColor="#FFFFFF", $borderColor="#5C3030", $legendText="Silo — отдельное хранилище на Tenant (деньги и ПДн)")
+AddElementTag("pool", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Pool — общее хранилище, изоляция через tenant_id и RLS")
+AddElementTag("observability", $bgColor="#7A5EA8", $fontColor="#FFFFFF", $borderColor="#523F70", $legendText="Мониторинг мультитенантного окружения")
+
+AddRelTag("scoped", $textColor="#2E7D5B", $lineColor="#2E7D5B", $legendText="Запрос с областью действия tenant_id")
+AddRelTag("telemetry", $textColor="#7A5EA8", $lineColor="#7A5EA8", $lineStyle=DottedLine(), $legendText="Телеметрия с меткой tenant_id")
+
+Person(tenant_admin, "Tenant Admin", "Администратор партнёра-оператора")
+Person(tenant_operator, "Tenant Operator", "Диспетчер партнёра")
+Person(account_manager, "Account Manager", "Менеджер корпоративного клиента внутри Tenant")
+Person(platform_support, "Platform Support", "Поддержка GoFuture. Видит все Tenant,\nПДн только маскированные")
+Person(driver, "Driver", "Работает в контуре одного Tenant")
+Person_Ext(developer, "Внешний разработчик", "Регистрирует приложение сам,\nбез участия платформы и инженера")
+System_Ext(partner_system, "Внешняя система партнёра", "Интеграция через партнёрский API,\nаутентификация по client credentials")
+System_Ext(corporate_idp, "Корпоративный IdP клиента", "SSO корпоративного Account по SAML")
+
+System_Boundary(platform, "GoFuture Platform") {
+
+    Container(gateway, "API Gateway", "Go", "Проверяет токен, извлекает tenant_id, market и роли.\nПрименяет квоту и ограничение частоты запросов по tenant_id.\nМаршрутизация в Home Region")
+
+    System_Boundary(iam_ctx, "Управление доступом") {
+        Container(iam, "IAM", "Keycloak", "Realm на каждый Tenant: пользователи разных тенантов\nне пересекаются в одном пространстве имён.\nOIDC для приложений, SAML для корпоративного SSO,\nclient credentials для машинных учётных записей", $tags="iam")
+        Container(tenant_registry, "Tenant Registry", "Go", "Реестр Tenant, Market, Home Region,\nкласс отказоустойчивости, тарифный план", $tags="iam")
+        Container(policy, "Policy Engine", "OPA", "Проверка роли, области видимости и режима доступа.\nЕдиная точка вычисления решения о доступе", $tags="iam")
+        Container(audit, "Audit Log", "Неизменяемое хранилище", "Каждое обращение к ПДн: кто, какая роль,\nкакая область, обоснование", $tags="iam")
+        Container(dev_portal, "Developer Portal", "Go", "Самообслуживание внешних разработчиков:\nрегистрация приложения, выпуск и ротация client credentials,\nпесочница с синтетическими данными.\nВыход в продакшн подтверждает Tenant Admin, а не платформа", $tags="iam")
+    }
+
+    System_Boundary(services, "Доменные сервисы") {
+        Container(order_svc, "Order", "Go", "Заявки. Маскирование ПДн выполняет владелец данных")
+        Container(trip_svc, "Trip", "Go", "Поездки")
+        Container(payment_svc, "Payment", "Python", "Платежи")
+        Container(ledger_svc, "Ledger", "Python", "Проводки. Прямой записи не имеет никто")
+        Container(analytics_svc, "Analytics API", "Python", "Только агрегаты, переход к отдельной записи невозможен")
+    }
+
+    System_Boundary(storage_pool, "Pool — общее хранилище") {
+        ContainerDb(pg_shared, "Shared Store", "PostgreSQL", "Order, Trip, Driver State, конфигурация.\nКолонка tenant_id + Row-Level Security:\nдаже при ошибке в коде запрос не вернёт чужие строки", $tags="pool")
+        ContainerDb(kafka_shared, "Kafka", "Общий кластер региона", "tenant_id в конверте каждого события.\nСписки доступа к топикам по Tenant", $tags="pool")
+    }
+
+    System_Boundary(storage_silo, "Silo — отдельное хранилище на каждый Tenant") {
+        ContainerDb(pg_billing_a, "Billing Store — Tenant A", "PostgreSQL", "Payment, Payout, Ledger, платёжные реквизиты.\nОтдельная база, отдельные учётные данные", $tags="silo")
+        ContainerDb(pg_billing_b, "Billing Store — Tenant B", "PostgreSQL", "То же для другого партнёра.\nФизическая, а не логическая изоляция", $tags="silo")
+        ContainerDb(pg_pii_a, "PII Store — Tenant A", "PostgreSQL", "Профили Passenger и Driver.\nШифрование на диске, ключ в Vault на Tenant", $tags="silo")
+        ContainerDb(pg_pii_b, "PII Store — Tenant B", "PostgreSQL", "То же для другого партнёра", $tags="silo")
+    }
+
+    System_Boundary(obs, "Мониторинг мультитенантного окружения") {
+        Container(prometheus, "Prometheus", "Метрики", "Все метрики размечены меткой tenant_id", $tags="observability")
+        Container(tenant_slo, "Tenant SLO Monitor", "Go", "Отдельный бюджет ошибок на каждого Tenant.\nОтвечает на вопрос «у кого именно сломалось»", $tags="observability")
+        Container(noisy_neighbor, "Noisy Neighbour Detector", "Flink", "Доля ресурсов на Tenant, обнаружение партнёра,\nвытесняющего остальных", $tags="observability")
+        Container(grafana, "Grafana", "Дашборды", "Дашборд платформы и дашборд на каждого Tenant.\nПартнёр видит только свои показатели", $tags="observability")
+        Container(billing_meter, "Usage Metering", "Go", "Учёт потребления по Tenant для тарификации", $tags="observability")
+    }
+}
+
+' === Аутентификация ===
+Rel(tenant_admin, gateway, "HTTPS + OIDC", $tags="scoped")
+Rel(tenant_operator, gateway, "HTTPS + OIDC", $tags="scoped")
+Rel(driver, gateway, "HTTPS + OIDC", $tags="scoped")
+Rel(platform_support, gateway, "HTTPS + OIDC, область Platform", $tags="scoped")
+Rel(account_manager, corporate_idp, "Корпоративный вход")
+Rel(corporate_idp, iam, "SAML-федерация в realm Tenant", $tags="scoped")
+Rel(partner_system, gateway, "Партнёрский API, client credentials", $tags="scoped")
+Rel(developer, dev_portal, "Регистрация приложения, выпуск ключей, песочница", "HTTPS", $tags="scoped")
+Rel(dev_portal, iam, "Создание OIDC-клиента в realm Tenant", $tags="scoped")
+Rel(tenant_admin, dev_portal, "Подтверждение выхода в продакшн: доступ к своим данным выдаёт тенант", $tags="scoped")
+Rel(dev_portal, billing_meter, "Регистрация client_id для учёта потребления", $tags="telemetry")
+
+Rel(gateway, iam, "Проверка токена, извлечение tenant_id, market, ролей", $tags="scoped")
+Rel(gateway, tenant_registry, "Home Region, тарифный план, квота", $tags="scoped")
+Rel(gateway, policy, "Решение о доступе: роль × область × режим", $tags="scoped")
+
+' === Доступ к данным ===
+Rel(gateway, order_svc, "Запрос с областью tenant_id", $tags="scoped")
+Rel(gateway, payment_svc, "Запрос с областью tenant_id", $tags="scoped")
+Rel(gateway, analytics_svc, "Запрос с областью tenant_id", $tags="scoped")
+Rel(order_svc, pg_shared, "SELECT под ролью tenant_id, RLS применяется СУБД")
+Rel(trip_svc, pg_shared, "SELECT под ролью tenant_id")
+Rel(order_svc, pg_pii_a, "ПДн Tenant A, отдельные учётные данные")
+Rel(order_svc, pg_pii_b, "ПДн Tenant B, отдельные учётные данные")
+Rel(payment_svc, pg_billing_a, "Платежи Tenant A")
+Rel(payment_svc, pg_billing_b, "Платежи Tenant B")
+Rel(ledger_svc, pg_billing_a, "Проводки Tenant A")
+Rel(ledger_svc, pg_billing_b, "Проводки Tenant B")
+Rel(order_svc, kafka_shared, "События с tenant_id в конверте")
+Rel(analytics_svc, pg_shared, "Только агрегаты по tenant_id")
+
+' === Аудит ===
+Rel(order_svc, audit, "Обращение к ПДн: роль, область, обоснование")
+Rel(payment_svc, audit, "Обращение к платёжным данным")
+Rel(gateway, audit, "Административные действия")
+
+' === Мониторинг ===
+Rel(gateway, prometheus, "Метрики с меткой tenant_id", $tags="telemetry")
+Rel(order_svc, prometheus, "Метрики с меткой tenant_id", $tags="telemetry")
+Rel(payment_svc, prometheus, "Метрики с меткой tenant_id", $tags="telemetry")
+Rel(prometheus, tenant_slo, "Расчёт бюджета ошибок на Tenant", $tags="telemetry")
+Rel(kafka_shared, noisy_neighbor, "Поток событий с tenant_id", $tags="telemetry")
+Rel(noisy_neighbor, prometheus, "Доля ресурсов на Tenant", $tags="telemetry")
+Rel(prometheus, billing_meter, "Потребление для тарификации", $tags="telemetry")
+Rel(tenant_slo, grafana, "Дашборд на каждого Tenant", $tags="telemetry")
+Rel(prometheus, grafana, "Дашборд платформы", $tags="telemetry")
+Rel(grafana, tenant_admin, "Партнёр видит только свои показатели")
+
+SHOW_LEGEND()
+@enduml

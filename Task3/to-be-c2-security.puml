@@ -1,0 +1,120 @@
+@startuml To_Be_C2_Security_GoFuture
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Доработка диаграммы C2 из Task1: GoFuture To-Be с инструментами защиты\nВСЕ ИЗМЕНЕНИЯ ОТНОСИТЕЛЬНО Task1/to-be-c2.puml ВЫДЕЛЕНЫ КРАСНЫМ\nСиние элементы — без изменений, доменный блок показан представителями (см. примечание)
+
+AddElementTag("new", $bgColor="#C0392B", $fontColor="#FFFFFF", $borderColor="#7B241C", $legendText="ДОБАВЛЕНО: инструменты защиты (красный)")
+AddElementTag("changed", $bgColor="#E74C3C", $fontColor="#FFFFFF", $borderColor="#922B21", $legendText="ИЗМЕНЕНО: существующий элемент с новыми требованиями (красный)")
+AddElementTag("existing", $bgColor="#4B7BA8", $fontColor="#FFFFFF", $borderColor="#31536F", $legendText="Без изменений — см. Task1/to-be-c2.puml")
+
+AddRelTag("new_rel", $textColor="#C0392B", $lineColor="#C0392B", $legendText="ДОБАВЛЕНО: защищённое взаимодействие")
+AddRelTag("mtls", $textColor="#C0392B", $lineColor="#C0392B", $lineStyle=DashedLine(), $legendText="ДОБАВЛЕНО: mTLS через service mesh")
+
+Person(passenger, "Passenger", "Заказывает поездки")
+Person(driver, "Driver", "Выполняет поездки")
+Person(tenant_admin, "Администратор Tenant", "Управляет контуром партнёра")
+Person_Ext(attacker, "Источник вредоносного трафика", "DDoS, перебор учётных данных, инъекции", $tags="new")
+
+System_Boundary(perimeter, "Внешний периметр — ДОБАВЛЕН ЦЕЛИКОМ") {
+    Container(ddos, "Защита от DDoS", "Anycast scrubbing", "Поглощение объёмных атак на уровне сети.\nФильтрация до попадания трафика в регион", $tags="new")
+    Container(waf, "WAF", "Web Application Firewall", "Фильтрация инъекций, ботов, аномальных запросов.\nПравила по OWASP + правила Market", $tags="new")
+    Container(edge_rl, "Rate Limiter", "Edge", "Ограничение частоты запросов по tenant_id, по IP\nи по учётной записи. Защита от перебора", $tags="new")
+    Container(cloud_fw, "Периметровый Firewall", "Cloud Firewall / Security Groups", "Межсетевой экран на границе Cloud Region.\nЗакрыты все порты, кроме входа через WAF\nи выхода через Egress Gateway", $tags="new")
+}
+
+System_Boundary(gofuture, "GoFuture Platform") {
+
+    Container(gateway, "API Gateway / Strangler Facade", "Go", "Единая точка входа. Маршрутизация по Market,\nверсионирование /v1 и /v2.\nДОБАВЛЕНО: проверка токена и области действия до маршрутизации", $tags="changed")
+
+    System_Boundary(mesh, "Service Mesh — ДОБАВЛЕН ЦЕЛИКОМ") {
+        Container(mesh_ctl, "Mesh Control Plane", "Istio / Linkerd", "Выпуск и ротация сертификатов рабочих нагрузок,\nполитики авторизации между сервисами", $tags="new")
+        Container(netpol, "Внутренний Firewall", "Kubernetes NetworkPolicy", "Межсетевой экран между сервисами.\nЗапрет по умолчанию: сервис видит только явно\nразрешённых соседей", $tags="new")
+    }
+
+    System_Boundary(platform_ctx, "Платформенный контекст") {
+        Container(iam, "IAM", "Keycloak", "Realm на каждый Tenant, OIDC и SAML", $tags="existing")
+        Container(tenant_registry, "Tenant Registry", "Go", "Tenant, Market, Home Region", $tags="existing")
+        Container(vault, "Vault", "HashiCorp Vault", "Секреты, ключи шифрования, динамические учётные данные БД.\nСекреты не хранятся в конфигурации и образах", $tags="new")
+        Container(audit, "Audit Log", "Хранилище аудита", "Неизменяемый журнал доступа к персональным данным\nи административных действий. Требование регуляторов", $tags="new")
+    }
+
+    System_Boundary(domain, "Доменные сервисы") {
+        Container(order_svc, "Order", "Go", "Заявки", $tags="existing")
+        Container(trip_svc, "Trip", "Go", "Поездки", $tags="existing")
+        Container(location_ingest, "Location Ingest", "Go", "Телеметрия водителей", $tags="existing")
+        Container(payment_svc, "Payment", "Python", "Платежи. Контур PCI DSS", $tags="changed")
+        Container(payout_svc, "Payout", "Python", "Выплаты. Контур PCI DSS", $tags="changed")
+        Container(ledger_svc, "Ledger", "Python", "Проводки", $tags="existing")
+    }
+
+    ContainerDb(pg, "PostgreSQL", "Хранилища сервисов", "ДОБАВЛЕНО: шифрование данных на диске,\nдинамические учётные данные из Vault", $tags="changed")
+    ContainerQueue(kafka, "Kafka", "Кластер региона", "ДОБАВЛЕНО: TLS и авторизация по спискам доступа на уровне топиков", $tags="changed")
+
+    Container(egress_gw, "Egress Gateway", "Go", "Единственный выход во внешние сети.\nФиксированные IP-адреса для внесения в списки доступа банков.\nВесь внешний трафик проходит через него и журналируется", $tags="new")
+}
+
+System_Ext(payment_provider, "Платёжные провайдеры", "Яндекс Пэй и локальные шлюзы")
+System_Ext(bank_api, "Банковские API", "Требуют фиксированных IP-адресов отправителя")
+System_Ext(maps, "Картографические провайдеры", "Маршруты и ETA")
+
+' === Периметр ===
+Rel(attacker, ddos, "Вредоносный трафик отсекается на границе", $tags="new_rel")
+Rel(passenger, ddos, "HTTPS", $tags="new_rel")
+Rel(driver, ddos, "HTTPS", $tags="new_rel")
+Rel(tenant_admin, ddos, "HTTPS", $tags="new_rel")
+Rel(ddos, waf, "Очищенный трафик", $tags="new_rel")
+Rel(waf, edge_rl, "Проверенные запросы", $tags="new_rel")
+Rel(edge_rl, cloud_fw, "Разрешённые запросы", "HTTPS", $tags="new_rel")
+Rel(cloud_fw, gateway, "Единственный открытый вход в Cloud Region", "HTTPS", $tags="new_rel")
+
+' === Аутентификация ===
+Rel(gateway, iam, "Проверка токена, области действия, tenant_id", $tags="new_rel")
+Rel(gateway, tenant_registry, "Market → Home Region")
+Rel(gateway, audit, "Журналирование доступа", $tags="new_rel")
+
+' === mTLS между сервисами ===
+Rel(gateway, order_svc, "mTLS", $tags="mtls")
+Rel(gateway, trip_svc, "mTLS", $tags="mtls")
+Rel(gateway, location_ingest, "mTLS", $tags="mtls")
+Rel(order_svc, trip_svc, "mTLS", $tags="mtls")
+Rel(payment_svc, ledger_svc, "mTLS", $tags="mtls")
+Rel(payout_svc, ledger_svc, "mTLS", $tags="mtls")
+Rel(mesh_ctl, order_svc, "Сертификаты рабочих нагрузок и политики", $tags="new_rel")
+Rel(mesh_ctl, payment_svc, "Сертификаты рабочих нагрузок и политики", $tags="new_rel")
+Rel(netpol, domain, "Запрет по умолчанию между пространствами имён", $tags="new_rel")
+
+' === Секреты и хранилища ===
+Rel(vault, payment_svc, "Динамические учётные данные и ключи", $tags="new_rel")
+Rel(vault, pg, "Ротация учётных данных БД", $tags="new_rel")
+Rel(order_svc, pg, "TLS-соединение", $tags="mtls")
+Rel(order_svc, kafka, "TLS + списки доступа к топикам", $tags="mtls")
+Rel(payment_svc, audit, "Доступ к платёжным данным журналируется", $tags="new_rel")
+
+' === Исходящий трафик ===
+Rel(payment_svc, egress_gw, "Только через egress", $tags="new_rel")
+Rel(payout_svc, egress_gw, "Только через egress", $tags="new_rel")
+Rel(egress_gw, payment_provider, "HTTPS с фиксированного IP", $tags="new_rel")
+Rel(egress_gw, bank_api, "HTTPS с фиксированного IP", $tags="new_rel")
+Rel(egress_gw, maps, "HTTPS с фиксированного IP", $tags="new_rel")
+
+note bottom of gateway
+  **Это доработка диаграммы Task1/to-be-c2.puml, а не новая диаграмма**
+
+  Показаны все добавленные и изменённые элементы — они
+  выделены красным, как требует задание.
+
+  Доменный блок сокращён до шести представителей из 22
+  сервисов: Order, Trip, Location Ingest, Payment, Payout,
+  Ledger. Остальные 16 не изменяются и подчиняются тем же
+  правилам — mTLS через service mesh, запрет по умолчанию
+  во внутреннем firewall, выход во внешние сети только
+  через Egress Gateway.
+
+  Полный состав сервисов — Task1/to-be-c2.puml.
+  Сокращение сделано ради читаемости: 22 сервиса плюс
+  10 элементов защиты не помещаются на одном полотне
+  без потери смысла.
+end note
+
+SHOW_LEGEND()
+@enduml
